@@ -3,7 +3,8 @@
 from fastapi import APIRouter
 from pydantic import EmailStr
 
-from app.core.auth import CurrentUser
+from app.core.auth import CurrentUser, OptionalToken
+from app.db import DbSession
 from app.schemas.auth import (
     AuthResponse,
     EmailRequest,
@@ -31,9 +32,9 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 @router.post("/login", response_model=AuthResponse)
-def login(body: LoginRequest):
-    """TODO: 실제로는 비밀번호 해시를 검증하고 실패 횟수·잠금을 관리한 뒤 JWT를 발급한다."""
-    return service.login(body.email, body.password, body.remember)
+def login(body: LoginRequest, db: DbSession):
+    """비밀번호 해시를 검증하고, 5회 실패하면 10분 잠근다. 성공하면 세션 토큰을 발급한다."""
+    return service.login(db, body.email, body.password, body.remember)
 
 
 @router.post("/social/{provider}", response_model=AuthResponse)
@@ -43,21 +44,21 @@ def social_login(provider: str, body: SocialLoginRequest):
 
 
 @router.post("/logout", response_model=Ok)
-def logout():
-    """TODO: 실제로는 현재 세션 토큰을 무효화한다."""
-    return service.logout()
+def logout(token: OptionalToken, db: DbSession):
+    """현재 세션 토큰을 무효화한다."""
+    return service.logout(db, token)
 
 
 @router.get("/me", response_model=User)
 def me(user: CurrentUser):
-    """TODO: 실제로는 토큰을 검증하고 세션의 사용자를 DB에서 읽는다."""
+    """토큰의 세션에서 사용자를 읽는다."""
     return user
 
 
 @router.post("/signup", response_model=SignupResponse)
-def signup(body: SignupRequest):
-    """TODO: 실제로는 미인증 사용자를 만들고 이메일 인증 코드를 보낸다."""
-    return service.signup(body.email, body.nickname)
+def signup(body: SignupRequest, db: DbSession):
+    """사용자를 DB에 저장한다. TODO: 이메일 인증 코드 발송."""
+    return service.signup(db, body.email, body.password, body.nickname)
 
 
 @router.post("/verify-email", response_model=VerifyEmailResponse)
