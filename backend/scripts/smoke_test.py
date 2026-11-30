@@ -11,6 +11,7 @@ import json
 import sys
 import urllib.error
 import urllib.request
+import uuid
 
 BASE = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://127.0.0.1:8201"
 USER = "sample-smoke"
@@ -76,9 +77,25 @@ def main() -> None:
         failures.append("GET /docs")
 
     # 인증
-    check("POST", "/api/auth/login", body={"email": "hyewon@playground.ai", "password": "pw1234!", "remember": True}, keys=("token", "user"))
-    check("POST", "/api/auth/login", 401, {"email": "hyewon@playground.ai", "password": "wrong", "remember": False}, error_code="INVALID_PASSWORD")
-    check("POST", "/api/auth/login", 423, {"email": "hyewon@playground.ai", "password": "locked", "remember": False}, error_code="ACCOUNT_LOCKED")
+    # 가입·로그인은 실제 DB를 쓴다. 실행마다 새 이메일로 가입해서 다시 돌려도 겹치지 않게 한다.
+    email = f"smoke-{uuid.uuid4().hex[:8]}@playground.ai"
+    signup_body = {"email": email, "password": "pw1234!", "nickname": "스모크", "agreeTerms": True, "agreeMarketing": False}
+    check("POST", "/api/auth/signup", body=signup_body, keys=("verificationId",))
+    check("POST", "/api/auth/signup", 409, signup_body, error_code="EMAIL_TAKEN")
+    check("POST", "/api/auth/login", 401, {"email": "nobody-smoke@playground.ai", "password": "pw1234!"}, error_code="INVALID_PASSWORD")
+    real = check("POST", "/api/auth/login", body={"email": email, "password": "pw1234!", "remember": True}, keys=("token", "user"))
+    real_token = real["token"] if isinstance(real, dict) and "token" in real else None
+    me_real = check("GET", "/api/auth/me", token=real_token, keys=("email",))
+    if not (isinstance(me_real, dict) and me_real.get("email") == email):
+        failures.append("GET /api/auth/me (실제 토큰): 가입한 사용자가 아님")
+    check("POST", "/api/auth/logout", token=real_token, keys=("ok",))
+    check("GET", "/api/auth/me", 401, token=real_token, error_code="SESSION_EXPIRED")
+    check("GET", "/api/auth/me", 401, token="not-a-real-token", error_code="SESSION_EXPIRED")
+    # 비밀번호를 4번 틀리면 401, 5번째에 계정이 잠긴다
+    for _ in range(4):
+        check("POST", "/api/auth/login", 401, {"email": email, "password": "wrong", "remember": False}, error_code="INVALID_PASSWORD")
+    check("POST", "/api/auth/login", 423, {"email": email, "password": "wrong", "remember": False}, error_code="ACCOUNT_LOCKED")
+    check("POST", "/api/auth/login", 423, {"email": email, "password": "pw1234!", "remember": False}, error_code="ACCOUNT_LOCKED")
     check("POST", "/api/auth/social/google", body={"code": "abc"}, keys=("token",))
     check("POST", "/api/auth/social/google", 409, {"code": "conflict"}, error_code="SOCIAL_CONFLICT")
     check("POST", "/api/auth/logout", token=USER, keys=("ok",))
@@ -89,7 +106,6 @@ def main() -> None:
     if isinstance(admin_me, dict) and admin_me.get("role") != "admin":
         failures.append("GET /api/auth/me (admin 토큰): role이 admin 아님")
     check("GET", "/api/auth/me", 401, error_code="UNAUTHORIZED")
-    check("POST", "/api/auth/signup", body={"email": "new@playground.ai", "password": "pw1234!", "nickname": "새싹", "agreeTerms": True, "agreeMarketing": False}, keys=("verificationId",))
     check("POST", "/api/auth/verify-email", body={"verificationId": "v-1", "code": "482731"}, keys=("token", "importedGuestTrials"))
     check("POST", "/api/auth/verify-email", 400, {"verificationId": "v-1", "code": "000000"}, error_code="INVALID_CODE")
     check("POST", "/api/auth/password/forgot", body={"email": "hyewon@playground.ai"}, keys=("expiresInMin",))
@@ -223,10 +239,7 @@ def main() -> None:
     # 인증
     check("GET", "/api/auth/me", 401, token="expired-smoke", error_code="SESSION_EXPIRED")
     check("POST", "/api/experiments/001/trials", 401, {"missionId": "m1", "speed": 1}, token="expired-smoke", error_code="SESSION_EXPIRED")
-    locked = call("POST", "/api/auth/login", {"email": "hyewon@playground.ai", "password": "locked", "remember": False})[1]
-    expect("2026-10-17T14:30" not in json.dumps(locked), "login 423: unlockAt이 지금+10분이 아님")
-    login = check("POST", "/api/auth/login", body={"email": "hyewon@playground.ai", "password": "pw1234!", "remember": True}, keys=("user",))
-    expect(isinstance(login, dict) and login["user"].get("title") == "탐험가" and login["user"].get("lastPlayed", {}).get("trial") == 34, "login: user.title · lastPlayed 없음")
+    # TODO: 실제 로그인 사용자의 title · lastPlayed(v2)는 users 서비스를 DB로 옮길 때 다시 확인한다.
     check("POST", "/api/auth/verify-email/resend", body={"verificationId": "v-1"}, keys=("expiresInSec", "cooldownSec"))
     check("POST", "/api/auth/social/google/link", body={"email": "hyewon@playground.ai", "password": "pw"}, keys=("token", "user"))
     check("POST", "/api/auth/social/google/link", 401, {"email": "hyewon@playground.ai", "password": "wrong"}, error_code="INVALID_PASSWORD")

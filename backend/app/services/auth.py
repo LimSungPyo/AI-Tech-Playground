@@ -2,10 +2,16 @@
 
 import uuid
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
+from app.core.security import hash_password, hash_token, new_token, verify_password
 from app.fixtures import users as fx
+from app.models.user import AuthSession, User
 
 
 def _sample_token(admin: bool = False) -> str:
@@ -14,22 +20,96 @@ def _sample_token(admin: bool = False) -> str:
 
 KST = timezone(timedelta(hours=9))
 
+MAX_LOGIN_ATTEMPTS = 5
+LOCK_MINUTES = 10
+SESSION_DAYS = 1
+REMEMBER_SESSION_DAYS = 30
 
-def _unlock_at() -> str:
-    """잠금 해제 시각 = 지금 + 10분(M-03 카운트다운이 실제로 흐르게)."""
-    return (datetime.now(KST) + timedelta(minutes=10)).isoformat(timespec="seconds")
+
+def _iso_kst(value: datetime) -> str:
+    return value.astimezone(KST).isoformat(timespec="seconds")
 
 
-def login(email: str, password: str, remember: bool) -> dict:
-    # TODO: 이메일로 사용자를 찾고 비밀번호 해시를 검증한다. 실패 횟수를 세어 5회면 10분 잠그고,
-    #       remember면 만료가 긴 세션을 만든 뒤 JWT를 발급한다.
-    if password == "wrong":
-        raise AppError(401, "INVALID_PASSWORD", "비밀번호가 맞지 않아요.", remainingAttempts=4)
-    if password == "locked":
-        raise AppError(423, "ACCOUNT_LOCKED", "비밀번호를 5번 잘못 입력해서 계정이 잠겼어요.", unlockAt=_unlock_at())
-    is_admin = email.lower().startswith("admin")
-    user = fx.ADMIN_USER if is_admin else fx.HYEWON
-    return {"token": _sample_token(is_admin), "user": deepcopy(user)}
+def user_to_dict(user: User) -> dict:
+    """DB 사용자 → API 응답의 User 모양."""
+    return {
+        "id": user.id,
+        "nickname": user.nickname,
+        "email": user.email,
+        "level": user.level,
+        "avatar": user.avatar,
+        "role": user.role,
+        "streak_days": user.streak_days,
+        "created_at": _iso_kst(user.created_at),
+        "interests": user.interests or [],
+        "skill": user.skill,
+        "partner": user.partner,
+        "has_played": user.has_played,
+    }
+
+
+def _issue_session(db: Session, user: User, remember: bool) -> str:
+    """세션을 만들어 DB에 저장하고 토큰 원문을 돌려준다(DB에는 해시만 저장)."""
+    token = new_token()
+    days = REMEMBER_SESSION_DAYS if remember else SESSION_DAYS
+    db.add(
+        AuthSession(
+            user_id=user.id,
+            token=hash_token(token),
+            kind="user",
+            remember=remember,
+            expires_at=datetime.now(UTC) + timedelta(days=days),
+        )
+    )
+    return token
+
+
+def login(db: Session, email: str, password: str, remember: bool) -> dict:
+    # TODO: 관리자 계정은 이 경로가 아니라 /api/admin/login(OTP·IP 확인)을 쓴다.
+    now = datetime.now(UTC)
+    user = db.scalar(select(User).where(User.email == email.lower()))
+    password_ok = verify_password(user.password_hash if user else None, password)
+
+    if user is None:
+        # 가입 여부를 알려 주지 않으려고 비밀번호가 틀린 것과 같은 응답을 준다
+        raise AppError(401, "INVALID_PASSWORD", "비밀번호가 맞지 않아요.", remainingAttempts=MAX_LOGIN_ATTEMPTS - 1)
+
+    if user.locked_until and user.locked_until > now:
+        raise AppError(
+            423,
+            "ACCOUNT_LOCKED",
+            "비밀번호를 5번 잘못 입력해서 계정이 잠겼어요.",
+            unlockAt=_iso_kst(user.locked_until),
+        )
+    if user.locked_until:  # 잠금 시간이 지났으면 실패 횟수도 처음부터
+        user.locked_until = None
+        user.failed_login_count = 0
+
+    if not password_ok:
+        user.failed_login_count += 1
+        if user.failed_login_count >= MAX_LOGIN_ATTEMPTS:
+            user.locked_until = now + timedelta(minutes=LOCK_MINUTES)
+            user.failed_login_count = 0
+            db.commit()
+            raise AppError(
+                423,
+                "ACCOUNT_LOCKED",
+                "비밀번호를 5번 잘못 입력해서 계정이 잠겼어요.",
+                unlockAt=_iso_kst(user.locked_until),
+            )
+        remaining = MAX_LOGIN_ATTEMPTS - user.failed_login_count
+        db.commit()
+        raise AppError(401, "INVALID_PASSWORD", "비밀번호가 맞지 않아요.", remainingAttempts=remaining)
+
+    if user.status != "active":
+        # TODO: withdrawing(탈퇴 유예)은 복구 화면(restore)으로 안내한다.
+        raise AppError(403, "ACCOUNT_INACTIVE", "이용할 수 없는 계정이에요.")
+
+    user.failed_login_count = 0
+    user.last_seen_at = now
+    token = _issue_session(db, user, remember)
+    db.commit()
+    return {"token": token, "user": user_to_dict(user)}
 
 
 def social_login(provider: str, code: str) -> dict:
@@ -42,13 +122,36 @@ def social_login(provider: str, code: str) -> dict:
     return {"token": _sample_token(), "user": deepcopy(fx.HYEWON)}
 
 
-def logout() -> dict:
-    # TODO: 현재 세션(토큰)을 무효화한다.
+def logout(db: Session, token: str | None) -> dict:
+    # 샘플 토큰이나 이미 없는 토큰이어도 성공으로 본다(프론트는 어차피 로컬 토큰을 지운다)
+    if token:
+        session = db.scalar(select(AuthSession).where(AuthSession.token == hash_token(token)))
+        if session and session.revoked_at is None:
+            session.revoked_at = datetime.now(UTC)
+            db.commit()
     return {"ok": True}
 
 
-def signup(email: str, nickname: str) -> dict:
-    # TODO: 이메일 중복을 확인하고 비밀번호를 해시해 미인증 사용자를 만든 뒤 6자리 코드를 메일로 보낸다.
+def signup(db: Session, email: str, password: str, nickname: str) -> dict:
+    # TODO: 지금은 가입하면 바로 active로 저장한다. 6자리 인증 코드를 메일로 보내고(미인증 상태로 저장),
+    #       verify_email에서 코드·만료(10분)·시도 횟수(5회)를 확인해 활성화해야 한다.
+    email = email.lower()
+    if db.scalar(select(User.id).where(User.email == email)):
+        raise AppError(409, "EMAIL_TAKEN", "이미 가입된 이메일이에요.")
+    db.add(
+        User(
+            id=f"u_{uuid.uuid4().hex[:12]}",
+            email=email,
+            password_hash=hash_password(password),
+            nickname=nickname,
+            status="active",
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:  # 동시에 같은 이메일로 가입한 경우
+        db.rollback()
+        raise AppError(409, "EMAIL_TAKEN", "이미 가입된 이메일이에요.")
     return {"verification_id": f"v-{uuid.uuid4().hex[:12]}", "email": email}
 
 
