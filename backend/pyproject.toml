@@ -3,13 +3,13 @@ name = "ai-tech-playground-backend"
 version = "0.0.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "fastapi==0.165.0",
-    "uvicorn[standard]==0.54.0",
+    "fastapi==0.170.1",
+    "uvicorn[standard]==0.58.0",
     "pydantic==2.14.4",
-    "pydantic-settings==2.16.3",
-    "sqlalchemy==2.1.9",
-    "psycopg[binary]==3.3.9",
-    "python-multipart==0.0.34",
+    "pydantic-settings==2.16.4",
+    "sqlalchemy==2.1.10",
+    "psycopg[binary]==3.3.11",
+    "python-multipart==0.0.37",
     "email-validator==2.4.0",
     "argon2-cffi==25.1.0",
 ]
@@ -31,5 +31,5 @@ exclude = ["app/fixtures/*", "scripts/smoke_test.py"]
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.6",
+    "ruff==0.17.8",
 ]
